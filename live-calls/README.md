@@ -23,6 +23,9 @@ Real-time active calls monitor for **MikoPBX**, available under **Telephony → 
 
 ```
 live-calls/
+├── DEPLOY.md
+├── README.md
+├── deploy.sh
 ├── install.sh
 ├── src/
 │   └── AdminCabinet/
@@ -30,10 +33,19 @@ live-calls/
 │       └── Views/LiveCalls/index.volt
 ├── patches/
 │   ├── elements-menu.snippet.txt
-│   └── en-Common.additions.php
+│   ├── en-Common.additions.php
+│   └── patch.php
 └── docker/
     └── mount-example.txt
 ```
+
+## Deployment
+
+See **[DEPLOY.md](DEPLOY.md)** for the complete guide:
+
+- Method A - quick copy into the running container (temporary).
+- Method B - persistent bind mounts with `deploy.sh` (recommended).
+- Manual patch, verification, update and uninstall steps.
 
 ## Installation
 
