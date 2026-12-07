@@ -1,0 +1,25 @@
+Menu entry for src/AdminCabinet/Library/Elements.php
+=====================================================
+
+1) Add the import near the other controller imports:
+
+use MikoPBX\AdminCabinet\Controllers\LiveCallsController;
+
+
+2) Inside the "setup" group (UI label: Telephony), add this block AFTER the
+   CallDetailRecordsController entry:
+
+                    CallDetailRecordsController::class => [
+                        'caption' => 'mm_CallDetailRecords',
+                        'iconclass' => 'list ul',
+                        'action' => 'index',
+                        'param' => '#reset-cache',
+                        'style' => '',
+                    ],
+                    LiveCallsController::class => [
+                        'caption' => 'mm_LiveCalls',
+                        'iconclass' => 'phone volume',
+                        'action' => 'index',
+                        'param' => '',
+                        'style' => '',
+                    ],

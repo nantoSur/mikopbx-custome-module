@@ -1,0 +1,16 @@
+Persistent installation example
+===============================
+
+Keep the custom files on the host and bind-mount them into the MikoPBX
+container so they survive container recreation/updates.
+
+Example docker run additions:
+
+  -v /var/spool/mikopbx/theme/php/LiveCallsController.php:/offload/rootfs/usr/www/src/AdminCabinet/Controllers/LiveCallsController.php:ro \
+  -v /var/spool/mikopbx/theme/livecalls:/offload/rootfs/usr/www/src/AdminCabinet/Views/LiveCalls:ro \
+  -v /var/spool/mikopbx/theme/php/Elements.php:/offload/rootfs/usr/www/src/AdminCabinet/Library/Elements.php:ro \
+  -v /var/spool/mikopbx/theme/php/Messages-en-Common.php:/offload/rootfs/usr/www/src/Common/Messages/en/Common.php:ro \
+
+Then restart the container:
+
+  docker restart mikopbx
