@@ -1,0 +1,10 @@
+[Unit]
+Description=Watch MikoPBX host network requests
+
+[Path]
+PathModified=/var/spool/mikopbx/hostnet/request.json
+PathChanged=/var/spool/mikopbx/hostnet/request.json
+Unit=mikopbx-hostnet.service
+
+[Install]
+WantedBy=multi-user.target

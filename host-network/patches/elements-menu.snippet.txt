@@ -1,0 +1,25 @@
+Menu entry for src/AdminCabinet/Library/Elements.php
+=====================================================
+
+1) Add the import near the other controller imports:
+
+use MikoPBX\AdminCabinet\Controllers\HostNetworkController;
+
+
+2) Inside the "networkSettings" group (UI label: Network), add this block
+   AFTER NetworkController:
+
+                    NetworkController::class => [
+                        'caption' => 'mm_Network',
+                        'iconclass' => 'globe',
+                        'action' => 'modify',
+                        'param' => '',
+                        'style' => '',
+                    ],
+                    HostNetworkController::class => [
+                        'caption' => 'mm_HostNetwork',
+                        'iconclass' => 'server',
+                        'action' => 'index',
+                        'param' => '',
+                        'style' => '',
+                    ],

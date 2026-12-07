@@ -1,0 +1,21 @@
+Persistent installation example
+===============================
+
+Keep the custom files on the host and bind-mount them into the MikoPBX
+container so they survive container recreation/updates.
+
+Example docker run additions:
+
+  -v /var/spool/mikopbx/hostnet:/hostnet \
+  -v /var/spool/mikopbx/theme/php/HostNetworkController.php:/offload/rootfs/usr/www/src/AdminCabinet/Controllers/HostNetworkController.php:ro \
+  -v /var/spool/mikopbx/theme/hostnetwork:/offload/rootfs/usr/www/src/AdminCabinet/Views/HostNetwork:ro \
+
+The shared request directory must be writable by the PHP-FPM user (www):
+
+  WWW_UID=$(docker exec mikopbx id -u www)
+  chown "$WWW_UID:$WWW_UID" /var/spool/mikopbx/hostnet
+  chmod 770 /var/spool/mikopbx/hostnet
+
+Then restart the container:
+
+  docker restart mikopbx

@@ -1,0 +1,351 @@
+#!/usr/bin/env python3
+"""
+MikoPBX host network helper.
+
+Watches /var/spool/mikopbx/hostnet/request.json (written by the MikoPBX admin
+module) and applies host network changes with netplan/NetworkManager.
+
+Actions:
+  status      - return current eth0 addresses, gateway and DNS
+  virtual-ip  - persist and add the fallback virtual IP (default 192.168.168.168/24)
+  apply       - change the primary eth0 address/gateway/DNS (keeps the virtual IP)
+  dry-run     - validate and return the resulting netplan config without writing
+
+This script runs as root on the Armbian host.
+"""
+
+import fcntl
+import ipaddress
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from datetime import datetime
+
+import yaml
+
+DIR = '/var/spool/mikopbx/hostnet'
+REQ = os.path.join(DIR, 'request.json')
+RESP = os.path.join(DIR, 'response.json')
+STATE = os.path.join(DIR, 'state.json')
+LOCK = os.path.join(DIR, 'apply.lock')
+NETPLAN = '/etc/netplan/armbian.yaml'
+BACKUP_DIR = '/var/backups/mikopbx-net'
+IFACE = 'eth0'
+DEFAULT_VIRTUAL_IP = '192.168.168.168/24'
+
+
+def now():
+    return datetime.now().isoformat(timespec='seconds')
+
+
+def write_response(payload):
+    payload['timestamp'] = now()
+    tmp = RESP + '.tmp'
+    with open(tmp, 'w') as fh:
+        json.dump(payload, fh, indent=2)
+    os.replace(tmp, RESP)
+
+
+def write_state(state=None):
+    if state is None:
+        state = current_state()
+    state['timestamp'] = now()
+    tmp = STATE + '.tmp'
+    with open(tmp, 'w') as fh:
+        json.dump(state, fh, indent=2)
+    os.replace(tmp, STATE)
+
+
+def run(cmd):
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
+
+
+def valid_cidr(value):
+    try:
+        ipaddress.ip_interface(value)
+        return True
+    except Exception:
+        return False
+
+
+def valid_ip(value):
+    try:
+        ipaddress.ip_address(value)
+        return True
+    except Exception:
+        return False
+
+
+def current_state():
+    addresses = []
+    rc, out, _ = run(['ip', '-4', '-j', 'addr', 'show', 'dev', IFACE])
+    if rc == 0:
+        try:
+            for item in json.loads(out):
+                for addr in item.get('addr_info', []):
+                    addresses.append(f"{addr['local']}/{addr['prefixlen']}")
+        except Exception:
+            pass
+
+    gateway = ''
+    rc, out, _ = run(['ip', '-4', '-j', 'route'])
+    if rc == 0:
+        try:
+            for route in json.loads(out):
+                if route.get('dst') == 'default' and route.get('dev') == IFACE:
+                    gateway = route.get('gateway', '')
+                    break
+        except Exception:
+            pass
+
+    dns = []
+    rc, out, _ = run(['netplan', 'get', 'ethernets.eth0.nameservers.addresses'])
+    if rc == 0:
+        for line in out.splitlines():
+            line = line.strip()
+            if line.startswith('- '):
+                value = line[2:].strip().strip('"').strip("'")
+                if valid_ip(value):
+                    dns.append(value)
+    if not dns:
+        try:
+            with open('/etc/resolv.conf') as fh:
+                for line in fh:
+                    if line.startswith('nameserver'):
+                        value = line.split()[1]
+                        if valid_ip(value) and value != '127.0.0.53':
+                            dns.append(value)
+        except Exception:
+            pass
+
+    return {'addresses': addresses, 'gateway': gateway, 'dns': dns}
+
+
+def wait_for_address(expected=None, timeout=20):
+    """netplan apply returns before NetworkManager finishes; poll briefly."""
+    deadline = time.time() + timeout
+    state = current_state()
+    while time.time() < deadline:
+        state = current_state()
+        if state['addresses']:
+            if expected is None or expected in state['addresses']:
+                return state
+        time.sleep(1)
+    return state
+
+
+def load_netplan():
+    with open(NETPLAN) as fh:
+        return yaml.safe_load(fh)
+
+
+def save_netplan(cfg):
+    os.makedirs(BACKUP_DIR, exist_ok=True)
+    stamp = datetime.now().strftime('%Y%m%d-%H%M%S')
+    shutil.copy2(NETPLAN, os.path.join(BACKUP_DIR, f'armbian.yaml.{stamp}'))
+    tmp = NETPLAN + '.tmp'
+    with open(tmp, 'w') as fh:
+        yaml.safe_dump(cfg, fh, sort_keys=False, default_flow_style=False)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, NETPLAN)
+
+
+def netplan_generate():
+    rc, _, err = run(['netplan', 'generate'])
+    if rc != 0:
+        raise RuntimeError('netplan generate failed: ' + err)
+
+
+def netplan_apply():
+    rc, _, err = run(['netplan', 'apply'])
+    if rc != 0:
+        raise RuntimeError('netplan apply failed: ' + err)
+
+
+def eth_section(cfg):
+    return cfg.setdefault('network', {}).setdefault('ethernets', {}).setdefault(IFACE, {})
+
+
+def add_virtual_ip(cfg, virtual_ip):
+    if not valid_cidr(virtual_ip):
+        raise ValueError('Invalid virtual IP/CIDR: ' + virtual_ip)
+    eth = eth_section(cfg)
+    addresses = list(eth.get('addresses') or [])
+    if virtual_ip not in addresses:
+        addresses.append(virtual_ip)
+    eth['addresses'] = addresses
+    eth['dhcp4'] = False
+    eth['dhcp6'] = False
+    return cfg
+
+
+def build_apply_cfg(cfg, request):
+    eth = eth_section(cfg)
+
+    address = (request.get('address') or '').strip()
+    if not valid_cidr(address):
+        raise ValueError('Invalid IP/CIDR: ' + address)
+
+    virtual_ip = (request.get('virtual_ip') or DEFAULT_VIRTUAL_IP).strip()
+    if not valid_cidr(virtual_ip):
+        raise ValueError('Invalid virtual IP/CIDR: ' + virtual_ip)
+
+    gateway = (request.get('gateway') or '').strip()
+    if gateway and not valid_ip(gateway):
+        raise ValueError('Invalid gateway: ' + gateway)
+
+    if gateway:
+        network = ipaddress.ip_interface(address).network
+        if ipaddress.ip_address(gateway) not in network:
+            raise ValueError('Gateway is not inside the subnet of ' + address)
+
+    addresses = [address]
+    if virtual_ip and virtual_ip not in addresses:
+        addresses.append(virtual_ip)
+    eth['addresses'] = addresses
+
+    if gateway:
+        routes = [r for r in (eth.get('routes') or []) if r.get('to') != '0.0.0.0/0']
+        routes.insert(0, {'to': '0.0.0.0/0', 'via': gateway, 'metric': 200})
+        eth['routes'] = routes
+
+    dns_raw = request.get('dns') or ''
+    if isinstance(dns_raw, str):
+        dns = [d.strip() for d in dns_raw.split(',') if d.strip()]
+    else:
+        dns = list(dns_raw)
+    if dns:
+        for server in dns:
+            if not valid_ip(server):
+                raise ValueError('Invalid DNS server: ' + server)
+        eth['nameservers'] = {'addresses': dns}
+
+    eth['dhcp4'] = False
+    eth['dhcp6'] = False
+    return cfg
+
+
+def main():
+    os.makedirs(DIR, exist_ok=True)
+
+    lock_fh = open(LOCK, 'w')
+    try:
+        fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return 0
+
+    if not os.path.isfile(REQ):
+        return 0
+
+    try:
+        with open(REQ) as fh:
+            request = json.load(fh)
+    except Exception as exc:
+        write_response({'status': 'error', 'message': 'Invalid request JSON: ' + str(exc)})
+        return 1
+
+    # Consume the request so the path unit does not retrigger on the same file.
+    try:
+        os.replace(REQ, REQ + '.processed')
+    except Exception:
+        pass
+
+    action = request.get('action', 'status')
+    request_id = request.get('id', '')
+
+    try:
+        if action == 'status':
+            state = current_state()
+            write_response({
+                'id': request_id,
+                'status': 'ok',
+                'message': 'Current host network',
+                'current': state,
+            })
+            write_state(state)
+
+        elif action == 'virtual-ip':
+            virtual_ip = (request.get('virtual_ip') or DEFAULT_VIRTUAL_IP).strip()
+            cfg = load_netplan()
+            add_virtual_ip(cfg, virtual_ip)
+            save_netplan(cfg)
+            netplan_generate()
+            write_response({
+                'id': request_id,
+                'status': 'applying',
+                'message': 'Adding virtual IP ' + virtual_ip,
+                'virtual_ip': virtual_ip,
+            })
+            time.sleep(1)
+            netplan_apply()
+            state = wait_for_address(virtual_ip)
+            write_response({
+                'id': request_id,
+                'status': 'applied',
+                'message': 'Virtual IP ensured: ' + virtual_ip,
+                'virtual_ip': virtual_ip,
+                'current': state,
+            })
+            write_state(state)
+
+        elif action in ('apply', 'dry-run'):
+            cfg = load_netplan()
+            cfg = build_apply_cfg(cfg, request)
+
+            if action == 'dry-run':
+                write_response({
+                    'id': request_id,
+                    'status': 'dry-run',
+                    'message': 'Configuration is valid; nothing applied',
+                    'preview': cfg,
+                })
+                return 0
+
+            save_netplan(cfg)
+            netplan_generate()
+            write_response({
+                'id': request_id,
+                'status': 'applying',
+                'message': 'Applying host network. The connection will move to the new IP.',
+                'address': request.get('address'),
+                'virtual_ip': request.get('virtual_ip'),
+            })
+            time.sleep(1)
+            netplan_apply()
+            state = wait_for_address(request.get('address'))
+            write_response({
+                'id': request_id,
+                'status': 'applied',
+                'message': 'Host network applied',
+                'current': state,
+            })
+            write_state(state)
+
+        else:
+            write_response({
+                'id': request_id,
+                'status': 'error',
+                'message': 'Unknown action: ' + action,
+            })
+            return 1
+
+    except Exception as exc:
+        write_response({
+            'id': request_id,
+            'status': 'error',
+            'message': str(exc),
+            'current': current_state(),
+        })
+        write_state()
+        return 1
+
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
